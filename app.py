@@ -21,7 +21,7 @@ with col2:
 def limpiar_numero(txt):
     if not txt:
         return 0.0
-    s = re.sub(r"[^\d,\.]", "", str(txt))
+    s = re.sub(r"[^\d,\.]", "", txt)
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
     elif "," in s:
@@ -49,106 +49,94 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
-            # Extraer tablas usando las líneas negras reales del formulario
-            tablas = page.extract_tables({
-                "vertical_strategy": "lines",
-                "horizontal_strategy": "lines",
-                "snap_tolerance": 4,
-            })
+            words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+            w_page = page.width
 
-            for tabla in tablas:
-                for fila in tabla:
-                    if not fila or len(fila) < 5:
-                        continue
+            y_inicio = 250
+            y_fin = 590
+            for w in words:
+                if "Denomina" in w["text"]:
+                    y_inicio = w["bottom"] + 2
+                if "Normas" in w["text"] and w["top"] > 400:
+                    y_fin = w["top"] - 5
 
-                    # Limpiar celdas nulas
-                    celdas = [str(c or "").strip() for c in fila]
-                    texto_fila = " ".join(celdas).upper()
+            palabras_tabla = [
+                w for w in words
+                if y_inicio <= w["top"] <= y_fin and w["text"] != "MODELO"
+            ]
 
-                    # Saltar encabezados o filas de "Normas de Origem" / "Observacoes"
-                    if "DENOMINA" in texto_fila or "NORMAS DE ORIGEM" in texto_fila or "OBSERVACOES" in texto_fila:
-                        continue
+            # Ordenar estrictamente por posición vertical (top) y luego horizontal (x0)
+            palabras_tabla.sort(key=lambda x: (x["top"], x["x0"]))
+            lineas = []
+            linea_actual = []
+            top_ref = None
 
-                    # Identificar columna NCM (suele ser índice 1) y columna Denominaciones (índice 2)
-                    # Buscamos dinámicamente por contenido para evitar columnas vacías intermedias
-                    col_ncm_txt = ""
-                    col_desc_txt = ""
-                    col_cant_txt = ""
-                    col_val_txt = ""
+            # Tolerancia de 6.5 pts: captura "Mangueras cod 10184407" junto con "41,000 - UN" y "68,47"
+            for w in palabras_tabla:
+                if top_ref is None or abs(w["top"] - top_ref) <= 6.5:
+                    linea_actual.append(w)
+                else:
+                    lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
+                    linea_actual = [w]
+                    top_ref = w["top"]
+                if top_ref is None:
+                    top_ref = w["top"]
+            if linea_actual:
+                lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
 
-                    # En la tabla de 6 columnas: [0]=Orden, [1]=NCM, [2]=Denominaciones, [3]=Cant, [4]=Valor, [5]=DJO
-                    if len(celdas) >= 6:
-                        col_ncm_txt = celdas[1]
-                        col_desc_txt = celdas[2]
-                        col_cant_txt = celdas[3]
-                        col_val_txt = celdas[4]
-                    elif len(celdas) == 5:
-                        col_ncm_txt = celdas[0]
-                        col_desc_txt = celdas[1]
-                        col_cant_txt = celdas[2]
-                        col_val_txt = celdas[3]
+            for lin in lineas:
+                col_ncm, col_desc, col_cant, col_val = [], [], [], []
 
-                    # Actualizar NCM si aparece en esta celda
-                    m_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", col_ncm_txt)
-                    if m_ncm:
-                        ncm_actual = m_ncm.group(0)
+                for w in lin:
+                    x_rel = w["x0"] / w_page
+                    if 0.10 <= x_rel < 0.20:
+                        col_ncm.append(w["text"])
+                    elif 0.20 <= x_rel < 0.56:
+                        col_desc.append(w["text"])
+                    elif 0.56 <= x_rel < 0.70:
+                        col_cant.append(w["text"])
+                    elif 0.70 <= x_rel < 0.80:
+                        col_val.append(w["text"])
 
-                    # Quitar la marca de agua "MODELO" si quedó pegada en la descripción
-                    lineas_desc = [
-                        l.strip() for l in col_desc_txt.split("\n")
-                        if l.strip() and l.strip().upper() != "MODELO"
-                    ]
-                    lineas_cant = [
-                        l.strip() for l in col_cant_txt.split("\n")
-                        if l.strip() and l.strip().upper() != "MODELO"
-                    ]
-                    lineas_val = [
-                        l.strip() for l in col_val_txt.split("\n")
-                        if l.strip() and l.strip().upper() != "MODELO"
-                    ]
+                txt_ncm = " ".join(col_ncm).strip()
+                txt_desc = " ".join(col_desc).strip()
+                txt_cant = " ".join(col_cant).strip()
+                txt_val = " ".join(col_val).strip()
 
-                    # Filtrar solo las líneas de descripción que tienen "cod XXXXX"
-                    codigos_en_celda = []
-                    for l in lineas_desc:
-                        m_cod = re.search(r"\bcod\.?\s*([A-Za-z0-9\-\.]+)", l, re.IGNORECASE)
-                        if m_cod:
-                            codigos_en_celda.append(m_cod.group(1).strip())
+                match_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", txt_ncm)
+                if match_ncm:
+                    ncm_actual = match_ncm.group(0)
 
-                    if not codigos_en_celda:
-                        continue
+                match_cod = re.search(r"\bcod\.?\s*([A-Za-z0-9\-\.]+)", txt_desc, re.IGNORECASE)
+                if match_cod:
+                    modelo = match_cod.group(1).strip()
 
-                    # Emparejar cada código encontrado en la celda con su cantidad y valor correspondiente
-                    for i, modelo in enumerate(codigos_en_celda):
-                        txt_c = lineas_cant[i] if i < len(lineas_cant) else (lineas_cant[-1] if lineas_cant else "")
-                        txt_v = lineas_val[i] if i < len(lineas_val) else (lineas_val[-1] if lineas_val else "")
+                    cantidad, unidad = "", ""
+                    match_cu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", txt_cant)
+                    if match_cu:
+                        cantidad = limpiar_numero(match_cu.group(1))
+                        unidad = mapear_unidad(match_cu.group(2), conv_u)
 
-                        cantidad = ""
-                        unidad = ""
-                        m_cu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", txt_c)
-                        if m_cu:
-                            cantidad = limpiar_numero(m_cu.group(1))
-                            unidad = mapear_unidad(m_cu.group(2), conv_u)
+                    monto_fob = limpiar_numero(txt_val) if txt_val else ""
 
-                        monto_fob = limpiar_numero(txt_v) if txt_v else ""
-
-                        filas_extraidas.append({
-                            "ITEM": len(filas_extraidas) + 1,
-                            "NCM": ncm_actual,
-                            "MODELO": modelo,
-                            "CANTIDAD": cantidad,
-                            "MONTO FOB": monto_fob,
-                            "UNIDAD DECLARADA": unidad
-                        })
+                    filas_extraidas.append({
+                        "ITEM": len(filas_extraidas) + 1,
+                        "NCM": ncm_actual,
+                        "MODELO": modelo,
+                        "CANTIDAD": cantidad,
+                        "MONTO FOB": monto_fob,
+                        "UNIDAD DECLARADA": unidad
+                    })
 
     return pd.DataFrame(filas_extraidas)
 
 if archivo_pdf:
     if st.button("Extraer Datos del PDF", type="primary"):
-        with st.spinner("Leyendo celdas del Certificado de Origen..."):
+        with st.spinner("Leyendo páginas del Certificado de Origen..."):
             df_res = extraer_datos_pdf(archivo_pdf.read(), convertir_unidades)
 
             if df_res.empty:
-                st.warning("No se encontraron productos con 'cod ...' en las tablas del PDF.")
+                st.warning("No se encontraron códigos con 'cod ...' en el PDF.")
             else:
                 st.success(f"¡Se extrajeron {len(df_res)} productos correctamente!")
 
