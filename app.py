@@ -49,65 +49,52 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
-            words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
-            w_page = page.width
+            # layout=True mantiene cada renglón visual exactamente alineado de izquierda a derecha
+            texto_pagina = page.extract_text(layout=True) or ""
+            lineas = texto_pagina.split("\n")
 
-            y_inicio = 250
-            y_fin = 590
-            for w in words:
-                if "Denomina" in w["text"]:
-                    y_inicio = w["bottom"] + 2
-                if "Normas" in w["text"] and w["top"] > 400:
-                    y_fin = w["top"] - 5
+            en_tabla = False
+            for linea in lineas:
+                linea_up = linea.upper()
 
-            # Filtrar palabras dentro de la tabla y excluir la columna 11 (DJO, que empieza en x_rel >= 0.80) y marca de agua
-            palabras_tabla = [
-                w for w in words
-                if y_inicio <= w["top"] <= y_fin
-                and (w["x0"] / w_page) < 0.80
-                and w["text"] != "MODELO"
-            ]
+                # Detectar inicio y fin de la tabla de productos en cada página
+                if "DENOMINA" in linea_up and ("NCM" in linea_up or "ORDEM" in linea_up):
+                    en_tabla = True
+                    continue
+                if "NORMAS DE ORIGEM" in linea_up:
+                    en_tabla = False
+                    continue
 
-            palabras_tabla.sort(key=lambda x: (x["top"], x["x0"]))
-            lineas = []
-            linea_actual = []
-            top_ref = None
+                if not en_tabla:
+                    continue
 
-            for w in palabras_tabla:
-                if top_ref is None or abs(w["top"] - top_ref) <= 6.5:
-                    linea_actual.append(w)
-                else:
-                    lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
-                    linea_actual = [w]
-                    top_ref = w["top"]
-                if top_ref is None:
-                    top_ref = w["top"]
-            if linea_actual:
-                lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
+                # Quitar la columna derecha de DJO (ej. "2124820 - 15/07/26" o "2124820 15/07/26")
+                linea_sin_djo = re.sub(r"\b\d{6,9}\s*[-–]?\s*\d{2}/\d{2}/\d{2,4}\b", "", linea)
 
-            for lin in lineas:
-                # Reconstruir texto de la línea entera (columnas 5 a 9)
-                texto_linea = " ".join(w["text"] for w in lin).strip()
-
-                # 1. Buscar si hay una NCM en la parte izquierda (x_rel < 0.22)
-                txt_izq = " ".join(w["text"] for w in lin if (w["x0"] / w_page) < 0.22)
-                m_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", txt_izq)
+                # Detectar si aparece una NCM en la parte izquierda de la línea (primeros 35 caracteres)
+                inicio_linea = linea_sin_djo[:35]
+                m_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", inicio_linea)
                 if m_ncm:
                     ncm_actual = m_ncm.group(0)
 
-                # 2. Buscar patrón universal: "cod <MODELO> ... <CANTIDAD> - <UNIDAD> <VALOR>"
-                # Tolerante a si la cantidad tiene miles/decimales y si el guion está pegado o separado
-                patron_fila = re.search(
-                    r"\bcod\.?\s*([A-Za-z0-9\-\.]+).*?(\d[\d\.,]*)\s*[-–]\s*([A-Za-z]+)\s+(\d[\d\.,]*)",
-                    texto_linea,
-                    re.IGNORECASE
-                )
+                # Buscar "cod <MODELO>" en cualquier parte de la línea (incluso si está pegado a texto)
+                m_cod = re.search(r"cod\.?\s*([A-Za-z0-9\-\.]{4,20})", linea_sin_djo, re.IGNORECASE)
+                if m_cod:
+                    modelo = m_cod.group(1).strip()
+                    resto = linea_sin_djo[m_cod.end():]
 
-                if patron_fila:
-                    modelo = patron_fila.group(1).strip()
-                    cantidad = limpiar_numero(patron_fila.group(2))
-                    unidad = mapear_unidad(patron_fila.group(3), conv_u)
-                    monto_fob = limpiar_numero(patron_fila.group(4))
+                    # Buscar Cantidad y Unidad (ej. "41,000 - UN" o "0,400 - M")
+                    cantidad, unidad, monto_fob = "", "", ""
+                    m_cu = re.search(r"(\d[\d\.,]*)\s*[-–]\s*([A-Za-z]+)", resto)
+                    if m_cu:
+                        cantidad = limpiar_numero(m_cu.group(1))
+                        unidad = mapear_unidad(m_cu.group(2), conv_u)
+
+                        # El valor FOB es el número que sigue inmediatamente después de la unidad
+                        despues_unidad = resto[m_cu.end():]
+                        m_val = re.search(r"(\d[\d\.,]*)", despues_unidad)
+                        if m_val:
+                            monto_fob = limpiar_numero(m_val.group(1))
 
                     filas_extraidas.append({
                         "ITEM": len(filas_extraidas) + 1,
@@ -117,31 +104,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                         "MONTO FOB": monto_fob,
                         "UNIDAD DECLARADA": unidad
                     })
-                else:
-                    # Respaldo por si algún producto viene sin cantidad o valor en la misma línea
-                    m_cod = re.search(r"\bcod\.?\s*([A-Za-z0-9\-\.]+)", texto_linea, re.IGNORECASE)
-                    if m_cod:
-                        modelo = m_cod.group(1).strip()
-                        m_cu = re.search(r"(\d[\d\.,]*)\s*[-–]\s*([A-Za-z]+)", texto_linea)
-                        cantidad = limpiar_numero(m_cu.group(1)) if m_cu else ""
-                        unidad = mapear_unidad(m_cu.group(2), conv_u) if m_cu else ""
-
-                        # Buscar el último número de la línea como valor FOB si existe después de la unidad
-                        monto_fob = ""
-                        if m_cu:
-                            resto = texto_linea[m_cu.end():].strip()
-                            m_val = re.search(r"(\d[\d\.,]*)", resto)
-                            if m_val:
-                                monto_fob = limpiar_numero(m_val.group(1))
-
-                        filas_extraidas.append({
-                            "ITEM": len(filas_extraidas) + 1,
-                            "NCM": ncm_actual,
-                            "MODELO": modelo,
-                            "CANTIDAD": cantidad,
-                            "MONTO FOB": monto_fob,
-                            "UNIDAD DECLARADA": unidad
-                        })
 
     return pd.DataFrame(filas_extraidas)
 
