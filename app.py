@@ -49,52 +49,76 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
-            # layout=True mantiene cada renglón visual exactamente alineado de izquierda a derecha
-            texto_pagina = page.extract_text(layout=True) or ""
-            lineas = texto_pagina.split("\n")
+            # Extraer caracteres reales ignorando letras gigantes (marca de agua MODELO)
+            chars_limpios = [c for c in page.chars if c.get("size", 10) < 16]
+            page_sin_marca = page.filter(lambda obj: obj.get("object_type") != "char" or obj.get("size", 10) < 16)
 
-            en_tabla = False
-            for linea in lineas:
-                linea_up = linea.upper()
+            words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
+            w_page = page.width
 
-                # Detectar inicio y fin de la tabla de productos en cada página
-                if "DENOMINA" in linea_up and ("NCM" in linea_up or "ORDEM" in linea_up):
-                    en_tabla = True
-                    continue
-                if "NORMAS DE ORIGEM" in linea_up:
-                    en_tabla = False
-                    continue
+            # Límites verticales amplios de la tabla central (ignora encabezado superior y pie inferior)
+            y_inicio = 230
+            y_fin = 610
+            for w in words:
+                if "Normas" in w["text"] and w["top"] > 450:
+                    y_fin = w["top"] - 5
 
-                if not en_tabla:
-                    continue
+            palabras_tabla = [
+                w for w in words
+                if y_inicio <= w["top"] <= y_fin and (w["x0"] / w_page) < 0.80
+            ]
 
-                # Quitar la columna derecha de DJO (ej. "2124820 - 15/07/26" o "2124820 15/07/26")
-                linea_sin_djo = re.sub(r"\b\d{6,9}\s*[-–]?\s*\d{2}/\d{2}/\d{2,4}\b", "", linea)
+            palabras_tabla.sort(key=lambda x: (x["top"], x["x0"]))
+            lineas = []
+            linea_actual = []
+            top_ref = None
 
-                # Detectar si aparece una NCM en la parte izquierda de la línea (primeros 35 caracteres)
-                inicio_linea = linea_sin_djo[:35]
-                m_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", inicio_linea)
-                if m_ncm:
-                    ncm_actual = m_ncm.group(0)
+            for w in palabras_tabla:
+                if top_ref is None or abs(w["top"] - top_ref) <= 5.5:
+                    linea_actual.append(w)
+                else:
+                    lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
+                    linea_actual = [w]
+                    top_ref = w["top"]
+                if top_ref is None:
+                    top_ref = w["top"]
+            if linea_actual:
+                lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
 
-                # Buscar "cod <MODELO>" en cualquier parte de la línea (incluso si está pegado a texto)
-                m_cod = re.search(r"cod\.?\s*([A-Za-z0-9\-\.]{4,20})", linea_sin_djo, re.IGNORECASE)
-                if m_cod:
-                    modelo = m_cod.group(1).strip()
-                    resto = linea_sin_djo[m_cod.end():]
+            for lin in lineas:
+                col_ncm, col_desc, col_cant, col_val = [], [], [], []
 
-                    # Buscar Cantidad y Unidad (ej. "41,000 - UN" o "0,400 - M")
-                    cantidad, unidad, monto_fob = "", "", ""
-                    m_cu = re.search(r"(\d[\d\.,]*)\s*[-–]\s*([A-Za-z]+)", resto)
-                    if m_cu:
-                        cantidad = limpiar_numero(m_cu.group(1))
-                        unidad = mapear_unidad(m_cu.group(2), conv_u)
+                for w in lin:
+                    x_rel = w["x0"] / w_page
+                    if 0.08 <= x_rel < 0.21:
+                        col_ncm.append(w["text"])
+                    elif 0.21 <= x_rel < 0.56:
+                        col_desc.append(w["text"])
+                    elif 0.56 <= x_rel < 0.70:
+                        col_cant.append(w["text"])
+                    elif 0.70 <= x_rel < 0.80:
+                        col_val.append(w["text"])
 
-                        # El valor FOB es el número que sigue inmediatamente después de la unidad
-                        despues_unidad = resto[m_cu.end():]
-                        m_val = re.search(r"(\d[\d\.,]*)", despues_unidad)
-                        if m_val:
-                            monto_fob = limpiar_numero(m_val.group(1))
+                txt_ncm = " ".join(col_ncm).strip()
+                txt_desc = " ".join(col_desc).strip()
+                txt_cant = " ".join(col_cant).strip()
+                txt_val = " ".join(col_val).strip()
+
+                match_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", txt_ncm)
+                if match_ncm:
+                    ncm_actual = match_ncm.group(0)
+
+                match_cod = re.search(r"\bcod\.?\s*([A-Za-z0-9\-\.]+)", txt_desc, re.IGNORECASE)
+                if match_cod:
+                    modelo = match_cod.group(1).strip()
+
+                    cantidad, unidad = "", ""
+                    match_cu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", txt_cant)
+                    if match_cu:
+                        cantidad = limpiar_numero(match_cu.group(1))
+                        unidad = mapear_unidad(match_cu.group(2), conv_u)
+
+                    monto_fob = limpiar_numero(txt_val) if txt_val else ""
 
                     filas_extraidas.append({
                         "ITEM": len(filas_extraidas) + 1,
