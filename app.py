@@ -57,14 +57,20 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
             w_page = page.width
 
-            # Buscar exactamente dónde termina el encabezado "Produtos" y dónde empieza "Normas"
-            y_inicio = 220
-            y_fin = 580
-            for w in words:
-                if w["text"] == "Produtos" and 180 <= w["top"] <= 260:
-                    y_inicio = w["bottom"] + 1
-                if w["text"] == "Normas" and w["top"] > 450:
-                    y_fin = w["top"] - 2
+            # Encontrar el borde inferior real de TODA la fila de títulos de la tabla
+            palabras_header = {"Ordem", "NCM", "Produtos", "Quantidade", "Valor", "DJO"}
+            bottoms_header = [
+                w["bottom"] for w in words
+                if w["text"] in palabras_header and 200 <= w["top"] <= 265
+            ]
+            y_inicio = (max(bottoms_header) + 2) if bottoms_header else 245
+
+            # Encontrar el inicio del bloque inferior "10. Normas de Origem"
+            tops_footer = [
+                w["top"] for w in words
+                if w["text"] in ("Normas", "Origem") and w["top"] > 450
+            ]
+            y_fin = (min(tops_footer) - 3) if tops_footer else 585
 
             palabras_tabla = [
                 w for w in words
@@ -76,7 +82,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             linea_actual = []
             top_ref = None
 
-            # Agrupar palabras por renglón visual (tolerancia 3.0 pt)
             for w in palabras_tabla:
                 if top_ref is None or abs(w["top"] - top_ref) <= 3.0:
                     linea_actual.append(w)
@@ -102,15 +107,22 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                     elif 0.70 <= x_rel < 0.80:
                         col_val.append(w["text"])
 
-                todos_los_renglones.append({
-                    "pag": num_pag,
-                    "ncm": " ".join(col_ncm).strip(),
-                    "desc": " ".join(col_desc).strip(),
-                    "cant": " ".join(col_cant).strip(),
-                    "val": " ".join(col_val).strip()
-                })
+                desc_str = " ".join(col_desc).strip()
+                ncm_str = " ".join(col_ncm).strip()
+                cant_str = " ".join(col_cant).strip()
+                val_str = " ".join(col_val).strip()
 
-    # Unir todos los renglones en un flujo continuo para capturar códigos partidos entre líneas o páginas
+                # Solo guardar renglones que tengan contenido real en alguna columna de datos
+                if desc_str or ncm_str or cant_str or val_str:
+                    todos_los_renglones.append({
+                        "pag": num_pag,
+                        "ncm": ncm_str,
+                        "desc": desc_str,
+                        "cant": cant_str,
+                        "val": val_str
+                    })
+
+    # Procesar todos los renglones en un flujo continuo
     ncm_actual = ""
     i = 0
     while i < len(todos_los_renglones):
@@ -124,22 +136,26 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
         cant_linea = reg["cant"]
         val_linea = reg["val"]
 
-        # Si el renglón termina en "cod" o "cod.", unir con el renglón siguiente (incluso si cambió de página)
-        if i + 1 < len(todos_los_renglones):
-            sig = todos_los_renglones[i + 1]
-            if re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE) and sig["desc"]:
+        # Si el renglón termina en "cod" o "cod.", buscar el siguiente renglón que tenga descripción
+        if re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE):
+            j = i + 1
+            while j < len(todos_los_renglones):
+                sig = todos_los_renglones[j]
                 match_ncm_sig = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", sig["ncm"])
                 if match_ncm_sig:
                     ncm_actual = match_ncm_sig.group(0)
-
-                desc_combinada = f"{desc_combinada} {sig['desc']}".strip()
                 if not cant_linea and sig["cant"]:
                     cant_linea = sig["cant"]
                 if not val_linea and sig["val"]:
                     val_linea = sig["val"]
-                i += 1
 
-        # Buscar todos los códigos alfanuméricos después de "cod" o "cod."
+                if sig["desc"]:
+                    desc_combinada = f"{desc_combinada} {sig['desc']}".strip()
+                    i = j
+                    break
+                j += 1
+
+        # Extraer todos los códigos alfanuméricos después de "cod" o "cod."
         matches_cod = list(re.finditer(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", desc_combinada, re.IGNORECASE))
         if matches_cod:
             cantidad, unidad = "", ""
