@@ -54,127 +54,149 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 lambda obj: obj.get("object_type") != "char" or obj.get("size", 10) < 16
             )
 
-            words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
-            w_page = page.width
+            # Extraer tablas usando los bordes reales del formulario MERCOSUL
+            tablas = page_sin_marca.extract_tables()
+            tabla_productos = None
 
-            # Encontrar el borde inferior real de TODA la fila de títulos de la tabla
-            palabras_header = {"Ordem", "NCM", "Produtos", "Quantidade", "Valor", "DJO"}
-            bottoms_header = [
-                w["bottom"] for w in words
-                if w["text"] in palabras_header and 200 <= w["top"] <= 265
-            ]
-            y_inicio = (max(bottoms_header) + 2) if bottoms_header else 245
+            for t in tablas:
+                for fila in t:
+                    texto_fila = " ".join([str(c or "") for c in fila])
+                    if "Denomina" in texto_fila or "Códigos NCM" in texto_fila:
+                        tabla_productos = t
+                        break
+                if tabla_productos:
+                    break
 
-            # Encontrar el inicio del bloque inferior "10. Normas de Origem"
-            tops_footer = [
-                w["top"] for w in words
-                if w["text"] in ("Normas", "Origem") and w["top"] > 450
-            ]
-            y_fin = (min(tops_footer) - 3) if tops_footer else 585
+            if not tabla_productos:
+                continue
 
-            palabras_tabla = [
-                w for w in words
-                if y_inicio <= w["top"] <= y_fin and (w["x0"] / w_page) < 0.80
-            ]
+            # Ubicar el índice exacto de cada columna según el encabezado de la tabla
+            idx_ncm, idx_desc, idx_cant, idx_val = 1, 2, 3, 4
+            fila_inicio_datos = 1
 
-            palabras_tabla.sort(key=lambda x: (round(x["top"], 1), x["x0"]))
-            lineas = []
-            linea_actual = []
-            top_ref = None
+            for r_idx, fila in enumerate(tabla_productos):
+                celdas = [str(c or "").replace("\n", " ").strip() for c in fila]
+                if any("Denomina" in c or "Produtos" in c for c in celdas):
+                    fila_inicio_datos = r_idx + 1
+                    for c_idx, c_txt in enumerate(celdas):
+                        if "NCM" in c_txt:
+                            idx_ncm = c_idx
+                        elif "Denomina" in c_txt or "Produtos" in c_txt:
+                            idx_desc = c_idx
+                        elif "Peso" in c_txt or "Quantidade" in c_txt:
+                            idx_cant = c_idx
+                        elif "Valor" in c_txt:
+                            idx_val = c_idx
+                    break
 
-            for w in palabras_tabla:
-                if top_ref is None or abs(w["top"] - top_ref) <= 3.0:
-                    linea_actual.append(w)
-                else:
-                    lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
-                    linea_actual = [w]
-                    top_ref = w["top"]
-                if top_ref is None:
-                    top_ref = w["top"]
-            if linea_actual:
-                lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
+            # Recorrer únicamente las filas internas de esa tabla
+            for fila in tabla_productos[fila_inicio_datos:]:
+                if len(fila) <= max(idx_ncm, idx_desc, idx_cant, idx_val):
+                    continue
 
-            for lin in lineas:
-                col_ncm, col_desc, col_cant, col_val = [], [], [], []
-                for w in lin:
-                    x_rel = w["x0"] / w_page
-                    if 0.08 <= x_rel < 0.205:
-                        col_ncm.append(w["text"])
-                    elif 0.205 <= x_rel < 0.56:
-                        col_desc.append(w["text"])
-                    elif 0.56 <= x_rel < 0.70:
-                        col_cant.append(w["text"])
-                    elif 0.70 <= x_rel < 0.80:
-                        col_val.append(w["text"])
+                raw_ncm = str(fila[idx_ncm] or "")
+                raw_desc = str(fila[idx_desc] or "")
+                raw_cant = str(fila[idx_cant] or "")
+                raw_val = str(fila[idx_val] or "")
 
-                desc_str = " ".join(col_desc).strip()
-                ncm_str = " ".join(col_ncm).strip()
-                cant_str = " ".join(col_cant).strip()
-                val_str = " ".join(col_val).strip()
+                # Detenerse si llegamos al bloque inferior ("No. de Ordem" / "10. Normas de Origem")
+                if "Normas" in raw_desc or "Normas" in raw_ncm or "No. de Ordem" in raw_ncm:
+                    break
 
-                # Solo guardar renglones que tengan contenido real en alguna columna de datos
-                if desc_str or ncm_str or cant_str or val_str:
+                lineas_desc = [l.strip() for l in raw_desc.split("\n") if l.strip()]
+                lineas_ncm = [l.strip() for l in raw_ncm.split("\n") if l.strip()]
+                lineas_cant = [l.strip() for l in raw_cant.split("\n") if l.strip()]
+                lineas_val = [l.strip() for l in raw_val.split("\n") if l.strip()]
+
+                # Capturar NCMs presentes en esta celda
+                ncms_celda = []
+                for ln in lineas_ncm:
+                    m = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", ln)
+                    if m:
+                        ncms_celda.append(m.group(0))
+
+                # Extraer pares (cantidad, unidad) y valores de esta celda
+                cants_celda = []
+                for lc in lineas_cant:
+                    mcu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", lc)
+                    if mcu:
+                        cants_celda.append((limpiar_numero(mcu.group(1)), mapear_unidad(mcu.group(2), conv_u)))
+
+                vals_celda = []
+                for lv in lineas_val:
+                    if re.search(r"\d", lv):
+                        vals_celda.append(limpiar_numero(lv))
+
+                # Guardar cada renglón de descripción de la celda junto con los datos asociados
+                ptr_cant = 0
+                ptr_val = 0
+                ncm_celda_actual = ncms_celda[0] if ncms_celda else ""
+
+                for idx_l, ld in enumerate(lineas_desc):
+                    # Si hay múltiples NCMs en la misma celda, actualizar cuando aparece un bloque de descripción
+                    if idx_l > 0 and len(ncms_celda) > 1 and re.match(r"^(PARTES|TUBOS|PARAFUSOS|OUTRAS|ACESSÓRIOS|COTOVELOS|CADEADOS|GUARNIÇÕES|APARELHOS|MICROFONES|QUADROS|POSIÇÕES)", ld, re.IGNORECASE):
+                        ncms_celda.pop(0)
+                        ncm_celda_actual = ncms_celda[0]
+
+                    tiene_cod_o_cont = bool(re.search(r"\bcod\b", ld, re.IGNORECASE))
+                    cant_u = ("", "")
+                    val_u = ""
+
+                    if tiene_cod_o_cont:
+                        if ptr_cant < len(cants_celda):
+                            cant_u = cants_celda[ptr_cant]
+                            ptr_cant += 1
+                        if ptr_val < len(vals_celda):
+                            val_u = vals_celda[ptr_val]
+                            ptr_val += 1
+
                     todos_los_renglones.append({
                         "pag": num_pag,
-                        "ncm": ncm_str,
-                        "desc": desc_str,
-                        "cant": cant_str,
-                        "val": val_str
+                        "ncm": ncm_celda_actual,
+                        "desc": ld,
+                        "cant": cant_u[0],
+                        "unidad": cant_u[1],
+                        "val": val_u
                     })
 
-    # Procesar todos los renglones en un flujo continuo
+    # Unir todos los renglones de la columna descripción en un flujo continuo entre páginas
     ncm_actual = ""
     i = 0
     while i < len(todos_los_renglones):
         reg = todos_los_renglones[i]
-
-        match_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", reg["ncm"])
-        if match_ncm:
-            ncm_actual = match_ncm.group(0)
+        if reg["ncm"]:
+            ncm_actual = reg["ncm"]
 
         desc_combinada = reg["desc"]
-        cant_linea = reg["cant"]
-        val_linea = reg["val"]
+        cant_final = reg["cant"]
+        unidad_final = reg["unidad"]
+        val_final = reg["val"]
 
-        # Si el renglón termina en "cod" o "cod.", buscar el siguiente renglón que tenga descripción
-        if re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE):
-            j = i + 1
-            while j < len(todos_los_renglones):
-                sig = todos_los_renglones[j]
-                match_ncm_sig = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", sig["ncm"])
-                if match_ncm_sig:
-                    ncm_actual = match_ncm_sig.group(0)
-                if not cant_linea and sig["cant"]:
-                    cant_linea = sig["cant"]
-                if not val_linea and sig["val"]:
-                    val_linea = sig["val"]
-
-                if sig["desc"]:
-                    desc_combinada = f"{desc_combinada} {sig['desc']}".strip()
-                    i = j
-                    break
-                j += 1
+        # Si el renglón termina en "cod" o "cod.", unir con el siguiente renglón (incluso si saltó de página)
+        if re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE) and (i + 1 < len(todos_los_renglones)):
+            sig = todos_los_renglones[i + 1]
+            if sig["ncm"]:
+                ncm_actual = sig["ncm"]
+            desc_combinada = f"{desc_combinada} {sig['desc']}".strip()
+            if cant_final == "" and sig["cant"] != "":
+                cant_final = sig["cant"]
+                unidad_final = sig["unidad"]
+            if val_final == "" and sig["val"] != "":
+                val_final = sig["val"]
+            i += 1
 
         # Extraer todos los códigos alfanuméricos después de "cod" o "cod."
         matches_cod = list(re.finditer(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", desc_combinada, re.IGNORECASE))
         if matches_cod:
-            cantidad, unidad = "", ""
-            match_cu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", cant_linea)
-            if match_cu:
-                cantidad = limpiar_numero(match_cu.group(1))
-                unidad = mapear_unidad(match_cu.group(2), conv_u)
-
-            monto_fob = limpiar_numero(val_linea) if val_linea else ""
-
             for m in matches_cod:
                 modelo = m.group(1).strip(".,;:")
                 filas_extraidas.append({
                     "ITEM": len(filas_extraidas) + 1,
                     "NCM": ncm_actual,
                     "MODELO": modelo,
-                    "CANTIDAD": cantidad,
-                    "MONTO FOB": monto_fob,
-                    "UNIDAD DECLARADA": unidad
+                    "CANTIDAD": cant_final,
+                    "MONTO FOB": val_final,
+                    "UNIDAD DECLARADA": unidad_final
                 })
 
         i += 1
@@ -213,6 +235,3 @@ if archivo_pdf:
                     label="📥 Descargar Excel Completado",
                     data=output,
                     file_name="Certificado_Extraido.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
-                st.dataframe(df_res, use_container_width=True)
