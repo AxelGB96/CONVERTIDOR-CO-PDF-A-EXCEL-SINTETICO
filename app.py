@@ -47,7 +47,7 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
     lista_ncms_pos = []   # (pag, top, ncm)
     lista_cants_pos = []  # (pag, top, cantidad, unidad)
     lista_vals_pos = []   # (pag, top, valor)
-    palabras_desc_todas = []  # (pag, top, x0, text)
+    palabras_desc_todas = []  # (pag, top, text)
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for num_pag, page in enumerate(pdf.pages, start=1):
@@ -57,12 +57,13 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             w_page = page.width
             words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
 
-            # Detectar límites verticales reales de la tabla usando los encabezados y el pie
-            y_inicio = 240
+            # El encabezado de la tabla ("Produtos", "Quantidade", "Valor") está alrededor de y = 265-285
+            # Esto deja 100% afuera el bloque superior de FIERGS ("Fax" está en y ~ 241)
+            y_inicio = 275
             y_fin = 585
             for w in words:
-                if w["text"] in ("Produtos", "Quantidade", "Valor") and 200 <= w["top"] <= 275:
-                    y_inicio = max(y_inicio, w["bottom"] + 1)
+                if w["text"] in ("Produtos", "Quantidade", "Valor") and 250 <= w["top"] <= 300:
+                    y_inicio = max(y_inicio, w["bottom"] + 2)
                 if w["text"] == "Normas" and w["top"] > 450:
                     y_fin = min(y_fin, w["top"] - 2)
 
@@ -71,7 +72,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 if y_inicio <= w["top"] <= y_fin and (w["x0"] / w_page) < 0.80
             ]
 
-            # Separar palabras por columna según su posición horizontal relativa
             w_ncm = [w for w in palabras_tabla if 0.08 <= (w["x0"] / w_page) < 0.205]
             w_desc = [w for w in palabras_tabla if 0.205 <= (w["x0"] / w_page) < 0.56]
             w_cant = [w for w in palabras_tabla if 0.56 <= (w["x0"] / w_page) < 0.70]
@@ -108,7 +108,7 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 if re.search(r"\d", w["text"]):
                     lista_vals_pos.append((num_pag, w["top"], limpiar_numero(w["text"])))
 
-            # 4. Ordenar palabras de la columna descripción en orden de lectura (renglón -> izquierda a derecha)
+            # 4. Ordenar palabras de la columna descripción en orden de lectura
             w_desc.sort(key=lambda x: (x["top"], x["x0"]))
             renglones_desc = []
             lin_d, top_d = [], None
@@ -127,8 +127,7 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 for w in renglon:
                     palabras_desc_todas.append((num_pag, w["top"], w["text"]))
 
-    # Recorrer el flujo continuo de palabras de la descripción:
-    # Cuando aparece "cod" o "cod.", la siguiente palabra es el código (sin importar saltos de línea o página)
+    # Recorrer el flujo continuo de palabras de la descripción
     filas_extraidas = []
     i = 0
     while i < len(palabras_desc_todas):
@@ -138,7 +137,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             _, _, sig_txt = palabras_desc_todas[i + 1]
             modelo = sig_txt.strip(".,;:")
 
-            # Buscar la NCM vigente: la última NCM ubicada arriba de (pag_w, top_w)
             ncm_encontrada = ""
             for p_n, t_n, cod_n in lista_ncms_pos:
                 if p_n < pag_w or (p_n == pag_w and t_n <= top_w + 4.0):
@@ -146,7 +144,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 else:
                     break
 
-            # Buscar Cantidad y Valor alineados a la misma altura (top_w) en esa página
             cant_encontrada, unidad_encontrada = "", ""
             mejor_dist_c = 999
             for p_c, t_c, c_val, u_val in lista_cants_pos:
