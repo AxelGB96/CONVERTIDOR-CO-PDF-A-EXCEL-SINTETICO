@@ -49,12 +49,10 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for num_pag, page in enumerate(pdf.pages, start=1):
-            # Ignorar marcas de agua gigantes (ej. MODELO)
             page_sin_marca = page.filter(
                 lambda obj: obj.get("object_type") != "char" or obj.get("size", 10) < 16
             )
 
-            # Extraer tablas usando los bordes reales del formulario MERCOSUL
             tablas = page_sin_marca.extract_tables()
             tabla_productos = None
 
@@ -70,7 +68,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             if not tabla_productos:
                 continue
 
-            # Ubicar el índice exacto de cada columna según el encabezado de la tabla
             idx_ncm, idx_desc, idx_cant, idx_val = 1, 2, 3, 4
             fila_inicio_datos = 1
 
@@ -89,7 +86,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                             idx_val = c_idx
                     break
 
-            # Recorrer únicamente las filas internas de esa tabla
             for fila in tabla_productos[fila_inicio_datos:]:
                 if len(fila) <= max(idx_ncm, idx_desc, idx_cant, idx_val):
                     continue
@@ -99,7 +95,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 raw_cant = str(fila[idx_cant] or "")
                 raw_val = str(fila[idx_val] or "")
 
-                # Detenerse si llegamos al bloque inferior ("No. de Ordem" / "10. Normas de Origem")
                 if "Normas" in raw_desc or "Normas" in raw_ncm or "No. de Ordem" in raw_ncm:
                     break
 
@@ -108,14 +103,12 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 lineas_cant = [l.strip() for l in raw_cant.split("\n") if l.strip()]
                 lineas_val = [l.strip() for l in raw_val.split("\n") if l.strip()]
 
-                # Capturar NCMs presentes en esta celda
                 ncms_celda = []
                 for ln in lineas_ncm:
                     m = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", ln)
                     if m:
                         ncms_celda.append(m.group(0))
 
-                # Extraer pares (cantidad, unidad) y valores de esta celda
                 cants_celda = []
                 for lc in lineas_cant:
                     mcu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", lc)
@@ -127,13 +120,11 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                     if re.search(r"\d", lv):
                         vals_celda.append(limpiar_numero(lv))
 
-                # Guardar cada renglón de descripción de la celda junto con los datos asociados
                 ptr_cant = 0
                 ptr_val = 0
                 ncm_celda_actual = ncms_celda[0] if ncms_celda else ""
 
                 for idx_l, ld in enumerate(lineas_desc):
-                    # Si hay múltiples NCMs en la misma celda, actualizar cuando aparece un bloque de descripción
                     if idx_l > 0 and len(ncms_celda) > 1 and re.match(r"^(PARTES|TUBOS|PARAFUSOS|OUTRAS|ACESSÓRIOS|COTOVELOS|CADEADOS|GUARNIÇÕES|APARELHOS|MICROFONES|QUADROS|POSIÇÕES)", ld, re.IGNORECASE):
                         ncms_celda.pop(0)
                         ncm_celda_actual = ncms_celda[0]
@@ -159,7 +150,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                         "val": val_u
                     })
 
-    # Unir todos los renglones de la columna descripción en un flujo continuo entre páginas
     ncm_actual = ""
     i = 0
     while i < len(todos_los_renglones):
@@ -172,7 +162,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
         unidad_final = reg["unidad"]
         val_final = reg["val"]
 
-        # Si el renglón termina en "cod" o "cod.", unir con el siguiente renglón (incluso si saltó de página)
         if re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE) and (i + 1 < len(todos_los_renglones)):
             sig = todos_los_renglones[i + 1]
             if sig["ncm"]:
@@ -185,7 +174,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 val_final = sig["val"]
             i += 1
 
-        # Extraer todos los códigos alfanuméricos después de "cod" o "cod."
         matches_cod = list(re.finditer(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", desc_combinada, re.IGNORECASE))
         if matches_cod:
             for m in matches_cod:
@@ -235,3 +223,6 @@ if archivo_pdf:
                     label="📥 Descargar Excel Completado",
                     data=output,
                     file_name="Certificado_Extraido.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+                st.dataframe(df_res, use_container_width=True)
