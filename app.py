@@ -44,116 +44,135 @@ def mapear_unidad(u, convertir=True):
     return mapa.get(u_clean, u_clean)
 
 def extraer_datos_pdf(pdf_bytes, conv_u=True):
-    bloques_texto_desc = []
-    eventos_ncm = []
-    lista_cants = []
-    lista_vals = []
+    lista_ncms_pos = []   # (pag, top, ncm)
+    lista_cants_pos = []  # (pag, top, cantidad, unidad)
+    lista_vals_pos = []   # (pag, top, valor)
+    palabras_desc_todas = []  # (pag, top, x0, text)
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
+        for num_pag, page in enumerate(pdf.pages, start=1):
             page_sin_marca = page.filter(
                 lambda obj: obj.get("object_type") != "char" or obj.get("size", 10) < 16
             )
+            w_page = page.width
+            words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
 
-            tablas = page_sin_marca.extract_tables()
-            tabla_productos = None
+            # Detectar límites verticales reales de la tabla usando los encabezados y el pie
+            y_inicio = 240
+            y_fin = 585
+            for w in words:
+                if w["text"] in ("Produtos", "Quantidade", "Valor") and 200 <= w["top"] <= 275:
+                    y_inicio = max(y_inicio, w["bottom"] + 1)
+                if w["text"] == "Normas" and w["top"] > 450:
+                    y_fin = min(y_fin, w["top"] - 2)
 
-            for t in tablas:
-                for fila in t:
-                    texto_fila = " ".join([str(c or "") for c in fila])
-                    if "Denomina" in texto_fila or "Códigos NCM" in texto_fila:
-                        tabla_productos = t
-                        break
-                if tabla_productos:
-                    break
+            palabras_tabla = [
+                w for w in words
+                if y_inicio <= w["top"] <= y_fin and (w["x0"] / w_page) < 0.80
+            ]
 
-            if not tabla_productos:
-                continue
+            # Separar palabras por columna según su posición horizontal relativa
+            w_ncm = [w for w in palabras_tabla if 0.08 <= (w["x0"] / w_page) < 0.205]
+            w_desc = [w for w in palabras_tabla if 0.205 <= (w["x0"] / w_page) < 0.56]
+            w_cant = [w for w in palabras_tabla if 0.56 <= (w["x0"] / w_page) < 0.70]
+            w_val = [w for w in palabras_tabla if 0.70 <= (w["x0"] / w_page) < 0.80]
 
-            idx_ncm, idx_desc, idx_cant, idx_val = 1, 2, 3, 4
-            fila_inicio_datos = 1
+            # 1. Registrar cada NCM con su página y altura exacta (top)
+            for w in sorted(w_ncm, key=lambda x: x["top"]):
+                m = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", w["text"])
+                if m:
+                    lista_ncms_pos.append((num_pag, w["top"], m.group(0)))
 
-            for r_idx, fila in enumerate(tabla_productos):
-                celdas = [str(c or "").replace("\n", " ").strip() for c in fila]
-                if any("Denomina" in c or "Produtos" in c for c in celdas):
-                    fila_inicio_datos = r_idx + 1
-                    for c_idx, c_txt in enumerate(celdas):
-                        if "NCM" in c_txt:
-                            idx_ncm = c_idx
-                        elif "Denomina" in c_txt or "Produtos" in c_txt:
-                            idx_desc = c_idx
-                        elif "Peso" in c_txt or "Quantidade" in c_txt:
-                            idx_cant = c_idx
-                        elif "Valor" in c_txt:
-                            idx_val = c_idx
-                    break
-
-            for fila in tabla_productos[fila_inicio_datos:]:
-                if len(fila) <= max(idx_ncm, idx_desc, idx_cant, idx_val):
-                    continue
-
-                raw_ncm = str(fila[idx_ncm] or "")
-                raw_desc = str(fila[idx_desc] or "")
-                raw_cant = str(fila[idx_cant] or "")
-                raw_val = str(fila[idx_val] or "")
-
-                if "Normas" in raw_desc or "Normas" in raw_ncm or "No. de Ordem" in raw_ncm:
-                    break
-
-                desc_celda = " ".join([l.strip() for l in raw_desc.split("\n") if l.strip()])
-                if desc_celda:
-                    ncms_en_celda = re.findall(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", raw_ncm)
-                    pos_inicio = sum(len(b) + 1 for b in bloques_texto_desc)
-                    if ncms_en_celda:
-                        eventos_ncm.append((pos_inicio, ncms_en_celda))
-                    bloques_texto_desc.append(desc_celda)
-
-                for lc in raw_cant.split("\n"):
-                    mcu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", lc.strip())
+            # 2. Agrupar cantidades por renglón en su columna
+            w_cant.sort(key=lambda x: (x["top"], x["x0"]))
+            lin_c, top_c = [], None
+            for w in w_cant:
+                if top_c is None or abs(w["top"] - top_c) <= 3.5:
+                    lin_c.append(w)
+                else:
+                    txt_c = " ".join(x["text"] for x in sorted(lin_c, key=lambda k: k["x0"]))
+                    mcu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", txt_c)
                     if mcu:
-                        lista_cants.append((limpiar_numero(mcu.group(1)), mapear_unidad(mcu.group(2), conv_u)))
+                        lista_cants_pos.append((num_pag, top_c, limpiar_numero(mcu.group(1)), mapear_unidad(mcu.group(2), conv_u)))
+                    lin_c, top_c = [w], w["top"]
+                if top_c is None:
+                    top_c = w["top"]
+            if lin_c:
+                txt_c = " ".join(x["text"] for x in sorted(lin_c, key=lambda k: k["x0"]))
+                mcu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", txt_c)
+                if mcu:
+                    lista_cants_pos.append((num_pag, top_c, limpiar_numero(mcu.group(1)), mapear_unidad(mcu.group(2), conv_u)))
 
-                for lv in raw_val.split("\n"):
-                    lv_clean = lv.strip()
-                    if re.search(r"\d", lv_clean):
-                        lista_vals.append(limpiar_numero(lv_clean))
+            # 3. Registrar valores en su columna
+            for w in sorted(w_val, key=lambda x: x["top"]):
+                if re.search(r"\d", w["text"]):
+                    lista_vals_pos.append((num_pag, w["top"], limpiar_numero(w["text"])))
 
-    texto_completo = " ".join(bloques_texto_desc)
-    matches_cod = list(re.finditer(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", texto_completo, re.IGNORECASE))
+            # 4. Ordenar palabras de la columna descripción en orden de lectura (renglón -> izquierda a derecha)
+            w_desc.sort(key=lambda x: (x["top"], x["x0"]))
+            renglones_desc = []
+            lin_d, top_d = [], None
+            for w in w_desc:
+                if top_d is None or abs(w["top"] - top_d) <= 3.5:
+                    lin_d.append(w)
+                else:
+                    renglones_desc.append(sorted(lin_d, key=lambda k: k["x0"]))
+                    lin_d, top_d = [w], w["top"]
+                if top_d is None:
+                    top_d = w["top"]
+            if lin_d:
+                renglones_desc.append(sorted(lin_d, key=lambda k: k["x0"]))
 
+            for renglon in renglones_desc:
+                for w in renglon:
+                    palabras_desc_todas.append((num_pag, w["top"], w["text"]))
+
+    # Recorrer el flujo continuo de palabras de la descripción:
+    # Cuando aparece "cod" o "cod.", la siguiente palabra es el código (sin importar saltos de línea o página)
     filas_extraidas = []
-    ncm_actual = ""
-    idx_evento = 0
+    i = 0
+    while i < len(palabras_desc_todas):
+        pag_w, top_w, txt_w = palabras_desc_todas[i]
 
-    for idx_m, m in enumerate(matches_cod):
-        pos_cod = m.start()
+        if re.match(r"^cod\.?$", txt_w, re.IGNORECASE) and (i + 1 < len(palabras_desc_todas)):
+            _, _, sig_txt = palabras_desc_todas[i + 1]
+            modelo = sig_txt.strip(".,;:")
 
-        while idx_evento < len(eventos_ncm) and eventos_ncm[idx_evento][0] <= pos_cod:
-            ncms_lista = eventos_ncm[idx_evento][1]
-            ncm_actual = ncms_lista[0]
-            idx_evento += 1
+            # Buscar la NCM vigente: la última NCM ubicada arriba de (pag_w, top_w)
+            ncm_encontrada = ""
+            for p_n, t_n, cod_n in lista_ncms_pos:
+                if p_n < pag_w or (p_n == pag_w and t_n <= top_w + 4.0):
+                    ncm_encontrada = cod_n
+                else:
+                    break
 
-        if idx_evento > 0 and len(eventos_ncm[idx_evento - 1][1]) > 1:
-            ncms_celda = eventos_ncm[idx_evento - 1][1]
-            inicio_celda = eventos_ncm[idx_evento - 1][0]
-            subtexto_celda = texto_completo[inicio_celda:pos_cod]
-            bloques_nom = re.findall(r"(?:OUTRAS OBRAS|TUBOS E PERFIS|PARAFUSOS|ACESSÓRIOS|COTOVELOS|CADEADOS|GUARNIÇÕES|APARELHOS|MICROFONES|QUADROS|POSIÇÕES|PARTES E ACESSÓRIOS)", subtexto_celda)
-            if bloques_nom:
-                idx_ncm_sub = min(len(bloques_nom) - 1, len(ncms_celda) - 1)
-                ncm_actual = ncms_celda[idx_ncm_sub]
+            # Buscar Cantidad y Valor alineados a la misma altura (top_w) en esa página
+            cant_encontrada, unidad_encontrada = "", ""
+            mejor_dist_c = 999
+            for p_c, t_c, c_val, u_val in lista_cants_pos:
+                if p_c == pag_w and abs(t_c - top_w) < mejor_dist_c and abs(t_c - top_w) <= 8.0:
+                    mejor_dist_c = abs(t_c - top_w)
+                    cant_encontrada, unidad_encontrada = c_val, u_val
 
-        modelo = m.group(1).strip(".,;:")
-        cant, unidad = lista_cants[idx_m] if idx_m < len(lista_cants) else ("", "")
-        val_fob = lista_vals[idx_m] if idx_m < len(lista_vals) else ""
+            val_encontrado = ""
+            mejor_dist_v = 999
+            for p_v, t_v, v_val in lista_vals_pos:
+                if p_v == pag_w and abs(t_v - top_w) < mejor_dist_v and abs(t_v - top_w) <= 8.0:
+                    mejor_dist_v = abs(t_v - top_w)
+                    val_encontrado = v_val
 
-        filas_extraidas.append({
-            "ITEM": idx_m + 1,
-            "NCM": ncm_actual,
-            "MODELO": modelo,
-            "CANTIDAD": cant,
-            "MONTO FOB": val_fob,
-            "UNIDAD DECLARADA": unidad
-        })
+            filas_extraidas.append({
+                "ITEM": len(filas_extraidas) + 1,
+                "NCM": ncm_encontrada,
+                "MODELO": modelo,
+                "CANTIDAD": cant_encontrada,
+                "MONTO FOB": val_encontrado,
+                "UNIDAD DECLARADA": unidad_encontrada
+            })
+            i += 2
+            continue
+
+        i += 1
 
     return pd.DataFrame(filas_extraidas)
 
