@@ -48,7 +48,7 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
     todos_los_renglones = []
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
+        for num_pag, page in enumerate(pdf.pages, start=1):
             # Ignorar marcas de agua gigantes (ej. MODELO)
             page_sin_marca = page.filter(
                 lambda obj: obj.get("object_type") != "char" or obj.get("size", 10) < 16
@@ -57,28 +57,28 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
             w_page = page.width
 
-            # Detectar dinámicamente el inicio (debajo de encabezado "Denominações"/"NCM") y el fin ("Normas")
-            y_inicio = 205
-            y_fin = 610
+            # Buscar exactamente dónde termina el encabezado "Produtos" y dónde empieza "Normas"
+            y_inicio = 220
+            y_fin = 580
             for w in words:
-                if w["text"] in ("Denominações", "Produtos", "Ordem") and 180 <= w["top"] <= 240:
-                    y_inicio = max(y_inicio, w["bottom"] + 2)
-                if "Normas" in w["text"] and w["top"] > 450:
-                    y_fin = w["top"] - 5
+                if w["text"] == "Produtos" and 180 <= w["top"] <= 260:
+                    y_inicio = w["bottom"] + 1
+                if w["text"] == "Normas" and w["top"] > 450:
+                    y_fin = w["top"] - 2
 
             palabras_tabla = [
                 w for w in words
                 if y_inicio <= w["top"] <= y_fin and (w["x0"] / w_page) < 0.80
             ]
 
-            palabras_tabla.sort(key=lambda x: (x["top"], x["x0"]))
+            palabras_tabla.sort(key=lambda x: (round(x["top"], 1), x["x0"]))
             lineas = []
             linea_actual = []
             top_ref = None
 
-            # Tolerancia ajustada (3.5) para no mezclar dos productos muy pegados verticalmente
+            # Agrupar palabras por renglón visual (tolerancia 3.0 pt)
             for w in palabras_tabla:
-                if top_ref is None or abs(w["top"] - top_ref) <= 3.5:
+                if top_ref is None or abs(w["top"] - top_ref) <= 3.0:
                     linea_actual.append(w)
                 else:
                     lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
@@ -93,9 +93,9 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                 col_ncm, col_desc, col_cant, col_val = [], [], [], []
                 for w in lin:
                     x_rel = w["x0"] / w_page
-                    if 0.08 <= x_rel < 0.21:
+                    if 0.08 <= x_rel < 0.205:
                         col_ncm.append(w["text"])
-                    elif 0.21 <= x_rel < 0.56:
+                    elif 0.205 <= x_rel < 0.56:
                         col_desc.append(w["text"])
                     elif 0.56 <= x_rel < 0.70:
                         col_cant.append(w["text"])
@@ -103,13 +103,14 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                         col_val.append(w["text"])
 
                 todos_los_renglones.append({
+                    "pag": num_pag,
                     "ncm": " ".join(col_ncm).strip(),
                     "desc": " ".join(col_desc).strip(),
                     "cant": " ".join(col_cant).strip(),
                     "val": " ".join(col_val).strip()
                 })
 
-    # Procesar todos los renglones en un flujo continuo (resuelve cortes entre fin de página e inicio de la siguiente)
+    # Unir todos los renglones en un flujo continuo para capturar códigos partidos entre líneas o páginas
     ncm_actual = ""
     i = 0
     while i < len(todos_los_renglones):
@@ -123,12 +124,10 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
         cant_linea = reg["cant"]
         val_linea = reg["val"]
 
-        # Si la descripción termina en "cod" / "cod." (incluso al final de una página), unir con el siguiente renglón
+        # Si el renglón termina en "cod" o "cod.", unir con el renglón siguiente (incluso si cambió de página)
         if i + 1 < len(todos_los_renglones):
             sig = todos_los_renglones[i + 1]
-            termina_en_cod = bool(re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE))
-            if termina_en_cod and sig["desc"]:
-                # Actualizar NCM si el renglón siguiente traía el NCM repetido al cambiar de página
+            if re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE) and sig["desc"]:
                 match_ncm_sig = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", sig["ncm"])
                 if match_ncm_sig:
                     ncm_actual = match_ncm_sig.group(0)
@@ -140,7 +139,7 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                     val_linea = sig["val"]
                 i += 1
 
-        # Extraer todos los códigos alfanuméricos después de "cod"
+        # Buscar todos los códigos alfanuméricos después de "cod" o "cod."
         matches_cod = list(re.finditer(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", desc_combinada, re.IGNORECASE))
         if matches_cod:
             cantidad, unidad = "", ""
