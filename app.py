@@ -45,7 +45,7 @@ def mapear_unidad(u, convertir=True):
 
 def extraer_datos_pdf(pdf_bytes, conv_u=True):
     filas_extraidas = []
-    ncm_actual = ""
+    todos_los_renglones = []
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
@@ -57,10 +57,12 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
             w_page = page.width
 
-            # Límites verticales de la tabla central
-            y_inicio = 230
+            # Detectar dinámicamente el inicio (debajo de encabezado "Denominações"/"NCM") y el fin ("Normas")
+            y_inicio = 205
             y_fin = 610
             for w in words:
+                if w["text"] in ("Denominações", "Produtos", "Ordem") and 180 <= w["top"] <= 240:
+                    y_inicio = max(y_inicio, w["bottom"] + 2)
                 if "Normas" in w["text"] and w["top"] > 450:
                     y_fin = w["top"] - 5
 
@@ -74,8 +76,9 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             linea_actual = []
             top_ref = None
 
+            # Tolerancia ajustada (3.5) para no mezclar dos productos muy pegados verticalmente
             for w in palabras_tabla:
-                if top_ref is None or abs(w["top"] - top_ref) <= 5.5:
+                if top_ref is None or abs(w["top"] - top_ref) <= 3.5:
                     linea_actual.append(w)
                 else:
                     lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
@@ -86,8 +89,6 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             if linea_actual:
                 lineas.append(sorted(linea_actual, key=lambda x: x["x0"]))
 
-            # Estructurar cada renglón detectado
-            registros_linea = []
             for lin in lineas:
                 col_ncm, col_desc, col_cant, col_val = [], [], [], []
                 for w in lin:
@@ -101,65 +102,67 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
                     elif 0.70 <= x_rel < 0.80:
                         col_val.append(w["text"])
 
-                registros_linea.append({
+                todos_los_renglones.append({
                     "ncm": " ".join(col_ncm).strip(),
                     "desc": " ".join(col_desc).strip(),
                     "cant": " ".join(col_cant).strip(),
                     "val": " ".join(col_val).strip()
                 })
 
-            # Recorrer renglones uniendo los que continúan en la línea siguiente
-            i = 0
-            while i < len(registros_linea):
-                reg = registros_linea[i]
+    # Procesar todos los renglones en un flujo continuo (resuelve cortes entre fin de página e inicio de la siguiente)
+    ncm_actual = ""
+    i = 0
+    while i < len(todos_los_renglones):
+        reg = todos_los_renglones[i]
 
-                match_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", reg["ncm"])
-                if match_ncm:
-                    ncm_actual = match_ncm.group(0)
+        match_ncm = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", reg["ncm"])
+        if match_ncm:
+            ncm_actual = match_ncm.group(0)
 
-                desc_combinada = reg["desc"]
-                cant_linea = reg["cant"]
-                val_linea = reg["val"]
+        desc_combinada = reg["desc"]
+        cant_linea = reg["cant"]
+        val_linea = reg["val"]
 
-                # Si la descripción termina en "cod" / "cod." o la línea siguiente es continuación
-                # (no tiene NCM nuevo, ni cantidad/valor propio, ni es texto genérico de nomenclatura)
-                if i + 1 < len(registros_linea):
-                    sig = registros_linea[i + 1]
-                    termina_en_cod = bool(re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE))
-                    sig_es_continuacion = (
-                        not sig["ncm"]
-                        and not sig["cant"]
-                        and not sig["val"]
-                        and sig["desc"] != ""
-                        and not re.match(r"^(PARTES|POSIÇÕES|--|Outros|TUBOS|PARAFUSOS|OUTRAS|ACESSÓRIOS|COTOVELOS|CADEADOS|GUARNIÇÕES|APARELHOS|MICROFONES|QUADROS)", sig["desc"], re.IGNORECASE)
-                    )
-                    if termina_en_cod or (re.search(r"\bcod\.?\b", desc_combinada, re.IGNORECASE) and sig_es_continuacion):
-                        desc_combinada = f"{desc_combinada} {sig['desc']}".strip()
-                        i += 1  # Consumir la línea siguiente ya unida
+        # Si la descripción termina en "cod" / "cod." (incluso al final de una página), unir con el siguiente renglón
+        if i + 1 < len(todos_los_renglones):
+            sig = todos_los_renglones[i + 1]
+            termina_en_cod = bool(re.search(r"\bcod\.?$", desc_combinada, re.IGNORECASE))
+            if termina_en_cod and sig["desc"]:
+                # Actualizar NCM si el renglón siguiente traía el NCM repetido al cambiar de página
+                match_ncm_sig = re.search(r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d{3}[A-Z])?\b", sig["ncm"])
+                if match_ncm_sig:
+                    ncm_actual = match_ncm_sig.group(0)
 
-                # Buscar cualquier código alfanumérico (letras, números, guiones, barras) después de "cod"
-                match_cod = re.search(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", desc_combinada, re.IGNORECASE)
-                if match_cod:
-                    modelo = match_cod.group(1).strip(".,;:")
-
-                    cantidad, unidad = "", ""
-                    match_cu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", cant_linea)
-                    if match_cu:
-                        cantidad = limpiar_numero(match_cu.group(1))
-                        unidad = mapear_unidad(match_cu.group(2), conv_u)
-
-                    monto_fob = limpiar_numero(val_linea) if val_linea else ""
-
-                    filas_extraidas.append({
-                        "ITEM": len(filas_extraidas) + 1,
-                        "NCM": ncm_actual,
-                        "MODELO": modelo,
-                        "CANTIDAD": cantidad,
-                        "MONTO FOB": monto_fob,
-                        "UNIDAD DECLARADA": unidad
-                    })
-
+                desc_combinada = f"{desc_combinada} {sig['desc']}".strip()
+                if not cant_linea and sig["cant"]:
+                    cant_linea = sig["cant"]
+                if not val_linea and sig["val"]:
+                    val_linea = sig["val"]
                 i += 1
+
+        # Extraer todos los códigos alfanuméricos después de "cod"
+        matches_cod = list(re.finditer(r"\bcod\.?\s+([A-Za-z0-9\-\/\.]+)", desc_combinada, re.IGNORECASE))
+        if matches_cod:
+            cantidad, unidad = "", ""
+            match_cu = re.search(r"([\d\.,]+)\s*[-–]?\s*([A-Za-z]+)", cant_linea)
+            if match_cu:
+                cantidad = limpiar_numero(match_cu.group(1))
+                unidad = mapear_unidad(match_cu.group(2), conv_u)
+
+            monto_fob = limpiar_numero(val_linea) if val_linea else ""
+
+            for m in matches_cod:
+                modelo = m.group(1).strip(".,;:")
+                filas_extraidas.append({
+                    "ITEM": len(filas_extraidas) + 1,
+                    "NCM": ncm_actual,
+                    "MODELO": modelo,
+                    "CANTIDAD": cantidad,
+                    "MONTO FOB": monto_fob,
+                    "UNIDAD DECLARADA": unidad
+                })
+
+        i += 1
 
     return pd.DataFrame(filas_extraidas)
 
