@@ -33,13 +33,24 @@ def limpiar_numero(txt):
         return txt
 
 def mapear_unidad(u, convertir=True):
-    u_clean = u.strip().upper()
+    u_clean = u.strip().upper().rstrip(".")
     if not convertir:
         return u_clean
     mapa = {
-        "UN": "UNIDAD", "UND": "UNIDAD", "M": "METRO",
-        "MT": "METRO", "MTS": "METRO", "KG": "KILOGRAMO",
-        "PAR": "PAR", "JGO": "JUEGO"
+        "UN": "UNIDAD", "UND": "UNIDAD", "UNID": "UNIDAD", "U": "UNIDAD",
+        "M": "METRO", "MT": "METRO", "MTS": "METRO",
+        "M2": "METRO CUADRADO", "MT2": "METRO CUADRADO",
+        "M3": "METRO CUBICO", "MT3": "METRO CUBICO",
+        "KG": "KILOGRAMO", "KGS": "KILOGRAMO",
+        "G": "GRAMO", "GR": "GRAMO", "GRS": "GRAMO",
+        "L": "LITRO", "LT": "LITRO", "LTS": "LITRO",
+        "ML": "MILILITRO",
+        "PAR": "PAR", "PR": "PAR",
+        "JGO": "JUEGO", "JG": "JUEGO",
+        "CJ": "CONJUNTO", "CJT": "CONJUNTO",
+        "PZA": "PIEZA", "PC": "PIEZA", "PCS": "PIEZA",
+        "ROL": "ROLLO", "RL": "ROLLO",
+        "CJA": "CAJA", "CX": "CAJA"
     }
     return mapa.get(u_clean, u_clean)
 
