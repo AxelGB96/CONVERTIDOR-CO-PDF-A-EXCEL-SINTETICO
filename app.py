@@ -44,9 +44,9 @@ def mapear_unidad(u, convertir=True):
     return mapa.get(u_clean, u_clean)
 
 def extraer_datos_pdf(pdf_bytes, conv_u=True):
-    lista_ncms_pos = []   # (pag, top, ncm)
-    lista_cants_pos = []  # (pag, top, cantidad, unidad)
-    lista_vals_pos = []   # (pag, top, valor)
+    lista_ncms_pos = []       # (pag, top, ncm)
+    lista_cants_pos = []      # (pag, top, cantidad, unidad)
+    lista_vals_pos = []       # (pag, top, valor)
     palabras_desc_todas = []  # (pag, top, text)
 
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -57,13 +57,21 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
             w_page = page.width
             words = page_sin_marca.extract_words(keep_blank_chars=False, use_text_flow=False)
 
-            # El encabezado de la tabla ("Produtos", "Quantidade", "Valor") está alrededor de y = 265-285
-            # Esto deja 100% afuera el bloque superior de FIERGS ("Fax" está en y ~ 241)
-            y_inicio = 275
+            # Ubicar el título "Produtos" de la columna 7 (está alrededor de x_rel 0.30-0.45)
+            # y tomar su borde inferior exacto (bottom) como techo de los datos.
+            y_inicio = None
+            for w in words:
+                x_rel = w["x0"] / w_page
+                if w["text"] == "Produtos" and 0.25 <= x_rel <= 0.50 and 220 <= w["top"] <= 310:
+                    y_inicio = w["bottom"] + 1.5
+                    break
+
+            if y_inicio is None:
+                y_inicio = 252
+
+            # Ubicar el inicio del pie de tabla ("10. Normas de Origem")
             y_fin = 585
             for w in words:
-                if w["text"] in ("Produtos", "Quantidade", "Valor") and 250 <= w["top"] <= 300:
-                    y_inicio = max(y_inicio, w["bottom"] + 2)
                 if w["text"] == "Normas" and w["top"] > 450:
                     y_fin = min(y_fin, w["top"] - 2)
 
@@ -125,6 +133,9 @@ def extraer_datos_pdf(pdf_bytes, conv_u=True):
 
             for renglon in renglones_desc:
                 for w in renglon:
+                    # Filtro de seguridad por si alguna palabra del bloque superior FIERGS rozara el borde
+                    if w["text"] in ("Fax", "Telefone", "E-mail", "BRASIL") and w["top"] < 260:
+                        continue
                     palabras_desc_todas.append((num_pag, w["top"], w["text"]))
 
     # Recorrer el flujo continuo de palabras de la descripción
